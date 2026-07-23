@@ -686,6 +686,14 @@ def _flashmla_metadata_apply(mod):
     get_mla_metadata._kunlun_patched = True
     mod.get_mla_metadata = get_mla_metadata
 
+    # Also patch flash_mla_with_kvcache and flash_mla_sparse_fwd with Kunlun implementations
+    from vllm_kunlun.ops.attention.flashmla import (
+        flash_mla_with_kvcache as _kunlun_flash_mla_with_kvcache,
+        flash_mla_sparse_prefill as _kunlun_flash_mla_sparse_fwd,
+    )
+    mod.flash_mla_with_kvcache = _kunlun_flash_mla_with_kvcache
+    mod.flash_mla_sparse_fwd = _kunlun_flash_mla_sparse_fwd
+
 
 for _flashmla_metadata_module in (
     "vllm.v1.attention.ops.flashmla",
@@ -1049,12 +1057,239 @@ def _sparse_indexer_oot_apply(mod):
     @CustomOp.register_oot(name="SparseAttnIndexer")
     class KunlunSparseAttnIndexer(mod.SparseAttnIndexer):
         def forward_oot(self, hidden_states, q_quant, k, weights):
-            # Kunlun no-op fallback: no DeepGEMM available.
-            # Fill topk_indices with -1 (no sparse tokens selected).
-            # Attention will rely solely on SWA window.
+            """Vectorized PyTorch top-K selection for Lightning Indexer on Kunlun.
+
+            Computes Q*K scores for each token against all compressed KV slots
+            in the indexer's paged K cache, then selects top-K positions.
+
+            Args:
+                hidden_states: [num_tokens, hidden_size] bf16 (unused for score,
+                    but shape gives num_tokens)
+                q_quant: [num_tokens, n_heads=64, head_dim=128] float8_e4m3fn
+                    (from fused_indexer_q_rope_quant_kunlun; stored as int8 on Kunlun)
+                k: None (K already written to cache by compressor)
+                weights: [num_tokens, n_heads=64] float32
+                    (includes q_scale * softmax_scale * head_scale folded in)
+            """
             import torch
+            from vllm.forward_context import get_forward_context
+
             num_tokens = hidden_states.shape[0]
+            topk_tokens = self.topk_tokens
+            device = hidden_states.device
+
+            # Pre-fill buffer with -1 (sentinel for "no token selected")
             self.topk_indices_buffer[:num_tokens] = -1
+
+            # Access per-layer indexer metadata from forward context
+            forward_context = get_forward_context()
+            attn_metadata = forward_context.attn_metadata
+            if attn_metadata is None or not isinstance(attn_metadata, dict):
+                # Warmup/profiling: no real metadata available
+                return self.topk_indices_buffer
+
+            k_cache_prefix_name = self.k_cache.prefix
+            indexer_meta = attn_metadata.get(k_cache_prefix_name)
+            if indexer_meta is None:
+                return self.topk_indices_buffer
+
+            # Get K cache: [num_blocks, block_size, head_dim_bytes=132] uint8
+            # Layout per slot: [128 bytes INT8 K values] + [4 bytes FP32 scale]
+            kv_cache = self.k_cache.kv_cache
+            if kv_cache.numel() == 0:
+                return self.topk_indices_buffer
+
+            num_blocks_cache = kv_cache.shape[0]
+            block_size_cache = kv_cache.shape[1]
+            head_dim_bytes = kv_cache.shape[-1]  # 132
+            head_dim = self.head_dim  # 128
+
+            # ---- Decode path ----
+            has_decode = indexer_meta.num_decode_tokens > 0
+            has_prefill = indexer_meta.num_prefills > 0
+            num_decode_tokens = indexer_meta.num_decode_tokens
+
+            if has_decode and indexer_meta.decode is not None:
+                decode_meta = indexer_meta.decode
+                # decode_meta.seq_lens: [batch] or [batch, next_n] int32
+                # decode_meta.block_table: [batch, max_blocks] int32
+                seq_lens = decode_meta.seq_lens
+                block_table = decode_meta.block_table
+
+                if seq_lens.dim() == 2:
+                    # MTP: [B, next_n] -> use last column as effective seq_len
+                    effective_seq_lens = seq_lens[:, -1]
+                else:
+                    effective_seq_lens = seq_lens
+
+                batch_size = effective_seq_lens.shape[0]
+
+                # Q: dequantize fp8 to float for score computation
+                # q_quant is stored as int8 (Kunlun cannot cast fp8->bf16)
+                # Shape: [num_tokens, 64, 128]
+                q_decode = q_quant[:num_decode_tokens]
+                w_decode = weights[:num_decode_tokens]  # [num_decode_tokens, 64]
+
+                # Dequant Q: treat as raw int8 values (scale already in weights)
+                q_float = q_decode.view(torch.int8).float()  # [T, 64, 128]
+
+                # Compute weighted Q sum across heads:
+                # q_summed[t, d] = sum_h(q[t,h,d] * w[t,h])
+                # This reduces multi-head to single-head for MQA-style K cache
+                q_weighted = q_float * w_decode.unsqueeze(-1)  # [T, 64, 128]
+                q_summed = q_weighted.sum(dim=1)  # [T, 128]
+
+                # Per-token top-K selection against paged K cache
+                for t in range(num_decode_tokens):
+                    if t >= batch_size:
+                        break
+                    seq_len = int(effective_seq_lens[t].item())
+                    if seq_len <= 0:
+                        continue
+
+                    # Gather K from paged cache for this request
+                    num_blocks_needed = (seq_len + block_size_cache - 1) // block_size_cache
+                    bt = block_table[t, :num_blocks_needed].long()
+
+                    # Collect all valid slots
+                    slots_per_block = min(block_size_cache, seq_len)
+                    all_k_int8 = []
+                    all_k_scale = []
+                    total_gathered = 0
+
+                    for blk_idx in range(num_blocks_needed):
+                        blk_id = int(bt[blk_idx].item())
+                        remaining = seq_len - total_gathered
+                        n_slots = min(block_size_cache, remaining)
+                        if n_slots <= 0:
+                            break
+                        # kv_cache[blk_id, :n_slots, :] -> [n_slots, 132]
+                        blk_data = kv_cache[blk_id, :n_slots, :]
+                        k_data = blk_data[:, :head_dim]  # [n_slots, 128] uint8 = int8
+                        k_scale_raw = blk_data[:, head_dim:head_dim+4].contiguous()
+                        # Interpret 4 bytes as float32 scale
+                        k_scale_f32 = k_scale_raw.view(torch.float32)  # [n_slots, 1]
+                        all_k_int8.append(k_data)
+                        all_k_scale.append(k_scale_f32)
+                        total_gathered += n_slots
+
+                    if not all_k_int8:
+                        continue
+
+                    # Concatenate all gathered K: [seq_len_actual, 128]
+                    k_int8_cat = torch.cat(all_k_int8, dim=0)
+                    k_scale_cat = torch.cat(all_k_scale, dim=0)  # [seq_len_actual, 1]
+
+                    # Dequant K: k_float = k_int8 * scale
+                    k_float = k_int8_cat.view(torch.int8).float() * k_scale_cat  # [S, 128]
+
+                    # Score: q_summed[t] @ k_float^T -> [S]
+                    scores = torch.matmul(q_summed[t:t+1], k_float.T).squeeze(0)  # [S]
+
+                    # Top-K selection
+                    actual_topk = min(topk_tokens, scores.shape[0])
+                    if actual_topk > 0:
+                        _, top_idx = scores.topk(actual_topk, dim=0)
+                        self.topk_indices_buffer[t, :actual_topk] = top_idx.to(torch.int32)
+
+            if has_prefill and indexer_meta.prefill is not None:
+                prefill_meta = indexer_meta.prefill
+                # Prefill: iterate over chunks
+                # Each chunk has cu_seqlen_ks, cu_seqlen_ke, block_table, token_start/end
+                q_prefill = q_quant[num_decode_tokens:num_tokens]
+                w_prefill = weights[num_decode_tokens:num_tokens]
+
+                q_float_p = q_prefill.view(torch.int8).float()  # [P, 64, 128]
+                q_weighted_p = q_float_p * w_prefill.unsqueeze(-1)  # [P, 64, 128]
+                q_summed_p = q_weighted_p.sum(dim=1)  # [P, 128]
+
+                for chunk in prefill_meta.chunks:
+                    token_start = chunk.token_start - num_decode_tokens
+                    token_end = chunk.token_end - num_decode_tokens
+                    cu_seqlen_ks = chunk.cu_seqlen_ks  # [num_seqs_in_chunk + 1]
+                    cu_seqlen_ke = chunk.cu_seqlen_ke  # [num_seqs_in_chunk + 1]
+
+                    if chunk.local_total_seq_lens == 0:
+                        continue
+
+                    # Gather K from paged cache
+                    # block_table: [num_seqs_in_chunk, max_blocks]
+                    chunk_bt = chunk.block_table
+                    local_cu = chunk.local_cu_seq_lens  # [num_seqs + 1]
+
+                    if local_cu is None:
+                        continue
+
+                    num_seqs = local_cu.shape[0] - 1
+
+                    # Gather all K for this chunk into contiguous buffer
+                    # Then per-token topk
+                    for seq_idx in range(num_seqs):
+                        seq_k_start = int(local_cu[seq_idx].item())
+                        seq_k_end = int(local_cu[seq_idx + 1].item())
+                        seq_k_len = seq_k_end - seq_k_start
+
+                        if seq_k_len <= 0:
+                            continue
+
+                        # Gather K from paged cache for this sequence
+                        num_blocks_needed = (seq_k_len + block_size_cache - 1) // block_size_cache
+                        bt_row = chunk_bt[seq_idx, :num_blocks_needed].long()
+
+                        all_k_int8 = []
+                        all_k_scale = []
+                        total_gathered = 0
+
+                        for blk_idx in range(num_blocks_needed):
+                            blk_id = int(bt_row[blk_idx].item())
+                            remaining = seq_k_len - total_gathered
+                            n_slots = min(block_size_cache, remaining)
+                            if n_slots <= 0:
+                                break
+                            blk_data = kv_cache[blk_id, :n_slots, :]
+                            k_data = blk_data[:, :head_dim]
+                            k_scale_raw = blk_data[:, head_dim:head_dim+4].contiguous()
+                            k_scale_f32 = k_scale_raw.view(torch.float32)
+                            all_k_int8.append(k_data)
+                            all_k_scale.append(k_scale_f32)
+                            total_gathered += n_slots
+
+                        if not all_k_int8:
+                            continue
+
+                        k_int8_cat = torch.cat(all_k_int8, dim=0)
+                        k_scale_cat = torch.cat(all_k_scale, dim=0)
+                        k_float = k_int8_cat.view(torch.int8).float() * k_scale_cat
+
+                        # Find which tokens in this chunk belong to this sequence
+                        # cu_seqlen_ks/ke define Q boundaries per sequence
+                        q_start = int(cu_seqlen_ks[seq_idx].item())
+                        q_end = int(cu_seqlen_ke[seq_idx].item())
+
+                        for qt in range(q_start, q_end):
+                            local_qt = token_start + qt
+                            if local_qt < 0 or local_qt >= q_summed_p.shape[0]:
+                                continue
+                            # This token can attend to K[0:qt_pos_in_seq] (causal)
+                            # qt_pos = qt - q_start gives relative position
+                            qt_pos = qt - q_start
+                            # In prefill, compressed seq_k_len is the compressed history
+                            # All tokens see the full compressed history
+                            causal_len = seq_k_len
+                            if causal_len <= 0:
+                                continue
+
+                            scores = torch.matmul(
+                                q_summed_p[local_qt:local_qt+1],
+                                k_float[:causal_len].T
+                            ).squeeze(0)
+
+                            actual_topk = min(topk_tokens, scores.shape[0])
+                            if actual_topk > 0:
+                                _, top_idx = scores.topk(actual_topk, dim=0)
+                                buf_idx = num_decode_tokens + local_qt
+                                self.topk_indices_buffer[buf_idx, :actual_topk] = top_idx.to(torch.int32)
+
             return self.topk_indices_buffer
 
     mod.KunlunSparseAttnIndexer = KunlunSparseAttnIndexer
@@ -1579,3 +1814,58 @@ def register_tool_parser():
     )
 
     _reg_tool_parser()
+
+
+# --- hook: Replace flash_mla_with_kvcache/sparse_fwd in nvidia.flashmla module ---
+def _v4_flashmla_kernels_applied(mod):
+    fn = getattr(mod, "flash_mla_with_kvcache", None)
+    return fn is not None and getattr(fn, "__module__", "").startswith("vllm_kunlun")
+
+
+def _v4_flashmla_kernels_apply(mod):
+    from vllm_kunlun.ops.attention.flashmla import (
+        flash_mla_with_kvcache as _kunlun_fmla,
+        flash_mla_sparse_prefill as _kunlun_sparse,
+    )
+    mod.flash_mla_with_kvcache = _kunlun_fmla
+    mod.flash_mla_sparse_fwd = _kunlun_sparse
+    logging.getLogger("vllm_kunlun").info(
+        "[KunlunPlugin] patched V4 FlashMLA kernels (flash_mla_with_kvcache + sparse_fwd)"
+    )
+
+
+_register_post_import_hook(
+    "vllm.models.deepseek_v4.nvidia.flashmla",
+    _v4_flashmla_kernels_applied,
+    _v4_flashmla_kernels_apply,
+)
+
+# --- hook: DeepSeek V4 FlashMLA padded heads (Kunlun does not need NVIDIA h_q alignment) ---
+def _flashmla_padded_heads_applied(mod):
+    cls = getattr(mod, "DeepseekV4FlashMLAAttention", None)
+    if cls is None:
+        return False
+    return getattr(cls, "_kunlun_no_pad", False)
+
+
+def _flashmla_padded_heads_apply(mod):
+    cls = getattr(mod, "DeepseekV4FlashMLAAttention", None)
+    if cls is None:
+        return
+
+    @classmethod
+    def _kunlun_get_padded_num_q_heads(cls_, num_heads: int) -> int:
+        return num_heads
+
+    cls.get_padded_num_q_heads = _kunlun_get_padded_num_q_heads
+    cls._kunlun_no_pad = True
+    logging.getLogger("vllm_kunlun").info(
+        "[KunlunPlugin] patched FlashMLA get_padded_num_q_heads (no padding)"
+    )
+
+
+_register_post_import_hook(
+    "vllm.models.deepseek_v4.nvidia.flashmla",
+    _flashmla_padded_heads_applied,
+    _flashmla_padded_heads_apply,
+)
