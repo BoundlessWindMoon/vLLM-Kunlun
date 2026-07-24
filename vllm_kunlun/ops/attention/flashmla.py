@@ -332,7 +332,7 @@ def flash_mla_sparse_prefill(
     q_lod_cpu: Optional[torch.Tensor] = None,
     d_v: int = 512,
     # V4 new kwargs
-    attn_sink: int = 0,
+    attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
     **kwargs,

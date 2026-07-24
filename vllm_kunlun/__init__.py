@@ -6,13 +6,13 @@ import logging
 import os
 import sys
 
-from vllm.logger import init_logger as init_vllm_logger
-
 OLD_IMPORT_HOOK = builtins.__import__
 
 
 def _configure_kunlun_logger() -> logging.Logger:
     """Reuse vLLM's handler for the vllm_kunlun logger tree."""
+    from vllm.logger import init_logger as init_vllm_logger
+
     vllm_logger = init_vllm_logger("vllm")
     kunlun_logger = logging.getLogger("vllm_kunlun")
 
@@ -220,29 +220,6 @@ def _fp8_kernels_apply(mod):
 
 _register_post_import_hook(
     "vllm.model_executor.kernels.linear", _fp8_kernels_applied, _fp8_kernels_apply
-)
-
-
-def _fp8_moe_applied(mod):
-    cls = getattr(mod, "Fp8MoEMethod", None)
-    return cls is not None and cls.__module__ == (
-        "vllm_kunlun.ops.fused_moe.layer"
-    )
-
-
-def _fp8_moe_apply(mod):
-    from vllm_kunlun.ops.fused_moe.layer import KunlunFp8MoEMethod
-
-    mod.Fp8MoEMethod = KunlunFp8MoEMethod
-    logging.getLogger("vllm_kunlun").info(
-        "[KunlunPlugin] selected block-FP8 MoE correctness fallback"
-    )
-
-
-_register_post_import_hook(
-    "vllm.model_executor.layers.quantization.fp8",
-    _fp8_moe_applied,
-    _fp8_moe_apply,
 )
 
 

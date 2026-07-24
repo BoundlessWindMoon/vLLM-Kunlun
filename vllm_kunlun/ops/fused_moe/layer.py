@@ -185,3 +185,10 @@ class KunlunFp8MoEMethod(Fp8MoEMethod):
             expert_y = expert_y * expert_weights.unsqueeze(-1)
             output.index_add_(0, token_rows, expert_y.to(output.dtype))
         return output.view_as(x)
+
+
+# Importing this module is the fallback registration point. This also resolves
+# the case where upstream fp8 imported this module before the plugin hook ran.
+import vllm.model_executor.layers.quantization.fp8 as _upstream_fp8
+
+_upstream_fp8.Fp8MoEMethod = KunlunFp8MoEMethod
