@@ -157,6 +157,29 @@ _register_post_import_hook(
 )
 
 
+def _deepseek_v4_cache_applied(mod):
+    fn = getattr(mod, "_dequantize_and_gather_k_cache_pytorch", None)
+    return getattr(fn, "_kunlun_patched", False)
+
+
+def _deepseek_v4_cache_apply(mod):
+    from vllm_kunlun.ops.deepseek_v4_cache import (
+        dequantize_and_gather_k_cache_pytorch,
+    )
+
+    dequantize_and_gather_k_cache_pytorch._kunlun_patched = True
+    mod._dequantize_and_gather_k_cache_pytorch = (
+        dequantize_and_gather_k_cache_pytorch
+    )
+
+
+_register_post_import_hook(
+    "vllm.models.deepseek_v4.common.ops.cache_utils",
+    _deepseek_v4_cache_applied,
+    _deepseek_v4_cache_apply,
+)
+
+
 # --- hook 4: apply_grammar_bitmask in vllm.v1.structured_output.utils -----
 # Replace the upstream xgrammar auto backend with torch_native on Kunlun XPU.
 def _grammar_bitmask_applied(mod):
@@ -943,9 +966,84 @@ def _v4_model_mhc_apply(mod):
             ):
                 __original_init(self, *args, **kwargs)
                 _patch_rmsnorm_instances(self)
+                import os
+                import torch
+                if os.getenv("VLLM_KUNLUN_V4_CAPTURE") != "1":
+                    return
+                if self.__class__.__name__ != "DeepseekV4ForCausalLM":
+                    return
+                layers = [(name, child) for name, child in self.named_modules()
+                          if child.__class__.__name__ == "DeepseekV4DecoderLayer"]
+                for name, child in layers:
+                    @torch.compiler.disable
+                    def _capture(_module, _inputs, output, *, _name=name):
+                        tensor = output[0] if isinstance(output, tuple) else output
+                        if not isinstance(tensor, torch.Tensor):
+                            return
+                        if tensor.ndim < 2 or not 1 < tensor.shape[0] <= 128:
+                            return
+                        value = tensor.detach().float()
+                        logging.getLogger("vllm_kunlun").info(
+                            "[V4Capture] %s shape=%s dtype=%s mean=%g rms=%g absmax=%g finite=%s",
+                            _name, tuple(tensor.shape), tensor.dtype,
+                            value.mean().item(), value.square().mean().sqrt().item(),
+                            value.abs().max().item(),
+                            bool(torch.isfinite(value).all().item()),
+                        )
+                    @torch.compiler.disable
+                    def _capture_attn(_module, _inputs, output, *, _name=name):
+                        _capture(
+                            _module,
+                            _inputs,
+                            output,
+                            _name=f"{_name}.attn.output",
+                        )
+
+                    @torch.compiler.disable
+                    def _capture_gate(_module, _inputs, output, *, _name=name):
+                        if _inputs:
+                            _capture(
+                                _module,
+                                _inputs,
+                                _inputs[0],
+                                _name=f"{_name}.ffn.input",
+                            )
+                        _capture(
+                            _module,
+                            _inputs,
+                            output,
+                            _name=f"{_name}.ffn.router",
+                        )
+
+                    child.register_forward_hook(_capture)
 
             _kunlun_model_init._kunlun_rmsnorm_patched = True
             model_cls.__init__ = _kunlun_model_init
+
+    causal_cls = getattr(mod, "DeepseekV4ForCausalLM", None)
+    original_compute_logits = getattr(causal_cls, "compute_logits", None)
+    if original_compute_logits is not None and not getattr(
+        original_compute_logits, "_kunlun_v4_capture_patched", False
+    ):
+        @wraps(original_compute_logits)
+        def _capture_compute_logits(self, hidden_states):
+            logits = original_compute_logits(self, hidden_states)
+            if os.getenv("VLLM_KUNLUN_V4_CAPTURE") == "1" and logits is not None:
+                import torch
+                values, indices = torch.topk(
+                    logits[-1].detach().float(),
+                    k=min(10, logits.shape[-1]),
+                )
+                logging.getLogger("vllm_kunlun").info(
+                    "[V4Capture] final_logits top_ids=%s top_values=%s finite=%s",
+                    indices.cpu().tolist(),
+                    values.cpu().tolist(),
+                    bool(torch.isfinite(logits).all().item()),
+                )
+            return logits
+
+        _capture_compute_logits._kunlun_v4_capture_patched = True
+        causal_cls.compute_logits = _capture_compute_logits
 
     moe_cls = getattr(mod, "DeepseekV4MoE", None)
     moe_forward = getattr(moe_cls, "forward", None)
@@ -1816,29 +1914,6 @@ def register_tool_parser():
     _reg_tool_parser()
 
 
-# --- hook: Replace flash_mla_with_kvcache/sparse_fwd in nvidia.flashmla module ---
-def _v4_flashmla_kernels_applied(mod):
-    fn = getattr(mod, "flash_mla_with_kvcache", None)
-    return fn is not None and getattr(fn, "__module__", "").startswith("vllm_kunlun")
-
-
-def _v4_flashmla_kernels_apply(mod):
-    from vllm_kunlun.ops.attention.flashmla import (
-        flash_mla_with_kvcache as _kunlun_fmla,
-        flash_mla_sparse_prefill as _kunlun_sparse,
-    )
-    mod.flash_mla_with_kvcache = _kunlun_fmla
-    mod.flash_mla_sparse_fwd = _kunlun_sparse
-    logging.getLogger("vllm_kunlun").info(
-        "[KunlunPlugin] patched V4 FlashMLA kernels (flash_mla_with_kvcache + sparse_fwd)"
-    )
-
-
-_register_post_import_hook(
-    "vllm.models.deepseek_v4.nvidia.flashmla",
-    _v4_flashmla_kernels_applied,
-    _v4_flashmla_kernels_apply,
-)
 
 # --- hook: DeepSeek V4 FlashMLA padded heads (Kunlun does not need NVIDIA h_q alignment) ---
 def _flashmla_padded_heads_applied(mod):

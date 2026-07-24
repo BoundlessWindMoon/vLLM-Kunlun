@@ -46,17 +46,26 @@ def _torch_pre(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
     hidden_size = residual.shape[-1]
     x = residual.reshape(-1, hc_mult * hidden_size)
     mixes = torch.nn.functional.linear(x.float(), fn.float())
+    mixes = mixes * torch.rsqrt(
+        x.float().square().mean(dim=-1, keepdim=True) + rms_eps
+    )
     hc_mult2 = hc_mult * hc_mult
     pre_raw, post_raw, comb_raw = torch.split(mixes, (hc_mult, hc_mult, hc_mult2), dim=-1)
     pre = torch.sigmoid(pre_raw * hc_scale[0] + hc_base[:hc_mult]) + hc_pre_eps
     post = torch.sigmoid(post_raw * hc_scale[1] + hc_base[hc_mult:2 * hc_mult])
-    comb = comb_raw.reshape(-1, hc_mult, hc_mult)
-    for _ in range(sinkhorn_repeat):
-        comb = comb.softmax(dim=-1)
-        comb = comb / comb.sum(dim=-2, keepdim=True).clamp_min(hc_sinkhorn_eps)
-    pre = pre / pre.sum(dim=-1, keepdim=True).clamp_min(hc_sinkhorn_eps)
+    comb_logits = (
+        comb_raw * hc_scale[2] + hc_base[2 * hc_mult:]
+    ).reshape(-1, hc_mult, hc_mult)
+    comb = torch.softmax(comb_logits, dim=-1) + hc_sinkhorn_eps
+    comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
+    for _ in range(sinkhorn_repeat - 1):
+        comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
     post = post * hc_post_mult_value
-    layer_input = torch.bmm(pre.unsqueeze(1), residual.reshape(-1, hc_mult, hidden_size)).squeeze(1)
+    layer_input = torch.sum(
+        pre.unsqueeze(-1) * residual.reshape(-1, hc_mult, hidden_size).float(),
+        dim=1,
+    ).to(residual.dtype)
     layer_input = _rms_norm(layer_input, norm_weight, norm_eps)
     return (
         post.reshape(*outer_shape, hc_mult),
@@ -68,18 +77,11 @@ def _torch_pre(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
 def mhc_pre_tilelang(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
                      hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
                      n_splits=1, norm_weight=None, norm_eps=1e-6):
-    try:
-        return _native_pre(
-            residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
-            hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
-            norm_weight, norm_eps,
-        )
-    except (ImportError, NotImplementedError):
-        return _torch_pre(
-            residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
-            hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
-            norm_weight, norm_eps,
-        )
+    return _torch_pre(
+        residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+        hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+        norm_weight, norm_eps,
+    )
 
 
 def mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix):

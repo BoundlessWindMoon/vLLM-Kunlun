@@ -361,8 +361,8 @@ def flash_mla_sparse_prefill(
 
     if out is None:
         out = torch.zeros([s_q, h_q, d_v], dtype=q.dtype, device=q.device)
-    max_logits = torch.zeros([s_q, h_q], dtype=q.dtype, device=q.device)
-    lse = torch.zeros([s_q, h_q], dtype=q.dtype, device=q.device)
+    max_logits = torch.zeros([s_q, h_q], dtype=torch.float32, device=q.device)
+    lse = torch.zeros([s_q, h_q], dtype=torch.float32, device=q.device)
 
     # If q_lod not provided (V4 path), create a simple [0, s_q] lod
     if q_lod_xpu is None:
@@ -391,7 +391,12 @@ def flash_mla_sparse_prefill(
     # out_scale = 1 / math.log2(math.e)
     # gpu_max_logits * out_scale = kunlun_lse
     # gpu_lse * out_scale = kunlun_lse
-    return out, max_logits.float(), lse.float()
+    lse = lse.float()
+    if isinstance(attn_sink, torch.Tensor):
+        sink = attn_sink[:h_q].to(device=lse.device, dtype=torch.float32)
+        sink_scale = torch.sigmoid(lse - sink.unsqueeze(0))
+        out.mul_(sink_scale.unsqueeze(-1).to(out.dtype))
+    return out, max_logits.float(), lse
 
 
 #
