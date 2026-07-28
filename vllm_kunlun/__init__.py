@@ -832,69 +832,79 @@ def _v4_attention_alias_apply(mod):
             None,
         )
 
-    def _bf16_insert(q, kv, swa_kv_cache_3d, slot_mapping, positions, cos_sin, eps, block_size):
-        # BF16 full-cache path fallback:
-        #   Q side: per-head RMSNorm (no weight) + GPT-J RoPE (in-place)
-        #   KV side: GPT-J RoPE + bf16 paged cache insert (no quant)
-        import math
+    import os as _os_bf16
+    _V4_BF16_FUSED_ROPE = _os_bf16.environ.get("KUNLUN_V4_BF16_FUSED_ROPE", "0") == "1"
+    _bf16_insert_warned = [False]
 
-        # q: [N, H, 512], kv: [N, 512]
+    def _bf16_insert(q, kv, swa_kv_cache_3d, slot_mapping, positions, cos_sin, eps, block_size):
+        # BF16 full-cache path: Q RMSNorm + GPT-J RoPE + KV RoPE, then paged
+        # cache write. q: [N, H, 512], kv: [N, 512].
         num_tokens = q.shape[0]
-        n_heads = q.shape[1] if q.ndim == 3 else 1
-        # DeepSeek-V4 MLA constants: kv_lora_rank=512, qk_rope_head_dim=64.
-        # These match the fused op signature which is model-specific.
-        head_dim = 512
         rope_dim = 64
 
-        # Q: per-head RMSNorm (no weight)
-        if q.ndim == 3:
+        native_ok = False
+        if _V4_BF16_FUSED_ROPE and hasattr(kunlun_ops, "fused_deepseek_v4_qnorm_rope_kv"):
+            try:
+                q_out = torch.empty_like(q)
+                kv_out = torch.empty_like(kv)
+                kunlun_ops.fused_deepseek_v4_qnorm_rope_kv(
+                    q.contiguous(), kv.contiguous(), cos_sin.contiguous(),
+                    positions.long(), q_out, kv_out, eps,
+                )
+                q.copy_(q_out)
+                kv_roped = kv_out
+                native_ok = True
+            except Exception as e:  # noqa: BLE001
+                if not _bf16_insert_warned[0]:
+                    import logging as _l
+                    _l.getLogger("vllm_kunlun").warning(
+                        "native fused_deepseek_v4_qnorm_rope_kv failed (%s); "
+                        "using torch path", e)
+                    _bf16_insert_warned[0] = True
+
+        if not native_ok:
+            # Torch path (known-correct): Q RMSNorm (no weight) + GPT-J RoPE + KV RoPE.
             q_float = q.float()
             rms = torch.rsqrt(q_float.square().mean(dim=-1, keepdim=True) + eps)
             q.copy_((q_float * rms).to(q.dtype))
-        else:
-            q_float = q.float()
-            rms = torch.rsqrt(q_float.square().mean(dim=-1, keepdim=True) + eps)
-            q.copy_((q_float * rms).to(q.dtype))
 
-        # GPT-J RoPE on last rope_dim dims of Q and KV
-        cos_sin_selected = cos_sin[positions]  # [N, 64]
-        cos_val = cos_sin_selected[:, :32]     # [N, 32]
-        sin_val = cos_sin_selected[:, 32:]     # [N, 32]
+            cos_sin_selected = cos_sin[positions]   # [N, 64]
+            cos_val = cos_sin_selected[:, :32]
+            sin_val = cos_sin_selected[:, 32:]
 
-        def apply_gptj_rope(x_rope):
-            # x_rope: [..., 64], interleaved pairs
-            x1 = x_rope[..., ::2]   # even indices
-            x2 = x_rope[..., 1::2]  # odd indices
-            cos_b = cos_val.view(*([1]*(x_rope.ndim-2)), num_tokens, 32) if x_rope.ndim > 2 else cos_val
-            sin_b = sin_val.view(*([1]*(x_rope.ndim-2)), num_tokens, 32) if x_rope.ndim > 2 else sin_val
-            if x_rope.ndim == 3:
-                # q case: [N, H, 64] -> cos/sin need [N, 1, 32]
-                cos_b = cos_val.unsqueeze(1)
-                sin_b = sin_val.unsqueeze(1)
-            out1 = x1.float() * cos_b.float() - x2.float() * sin_b.float()
-            out2 = x1.float() * sin_b.float() + x2.float() * cos_b.float()
-            out = torch.stack([out1, out2], dim=-1).flatten(-2).to(x_rope.dtype)
-            return out
+            def apply_gptj_rope(x_rope):
+                x1 = x_rope[..., ::2]
+                x2 = x_rope[..., 1::2]
+                if x_rope.ndim == 3:
+                    cos_b = cos_val.unsqueeze(1)
+                    sin_b = sin_val.unsqueeze(1)
+                else:
+                    cos_b = cos_val
+                    sin_b = sin_val
+                out1 = x1.float() * cos_b.float() - x2.float() * sin_b.float()
+                out2 = x1.float() * sin_b.float() + x2.float() * cos_b.float()
+                return torch.stack([out1, out2], dim=-1).flatten(-2).to(x_rope.dtype)
 
-        # Apply RoPE to Q last 64 dims
-        if q.ndim == 3:
             q[..., -rope_dim:] = apply_gptj_rope(q[..., -rope_dim:])
-        else:
-            q[..., -rope_dim:] = apply_gptj_rope(q[..., -rope_dim:])
+            kv_roped = kv.clone()
+            kv_roped[..., -rope_dim:] = apply_gptj_rope(kv[..., -rope_dim:])
 
-        # Apply RoPE to KV last 64 dims
-        kv_roped = kv.clone()
-        kv_roped[..., -rope_dim:] = apply_gptj_rope(kv[..., -rope_dim:])
-
-        # Write into paged cache
+        # Vectorized paged-cache write (no per-token .item() D2H sync).
         # swa_kv_cache_3d: [num_blocks, block_size, 512]
-        for i in range(num_tokens):
-            slot = slot_mapping[i].item()
-            if slot < 0:
-                continue
-            block_idx = slot // block_size
-            offset = slot % block_size
-            swa_kv_cache_3d[block_idx, offset, :] = kv_roped[i]
+        try:
+            slots = slot_mapping.to(torch.long)
+            valid = slots >= 0
+            if bool(valid.any()):
+                v_slots = slots[valid]
+                swa_kv_cache_3d[v_slots // block_size, v_slots % block_size, :] = (
+                    kv_roped[valid].to(swa_kv_cache_3d.dtype)
+                )
+        except Exception:
+            for i in range(num_tokens):
+                slot = slot_mapping[i].item()
+                if slot < 0:
+                    continue
+                swa_kv_cache_3d[slot // block_size, slot % block_size, :] = kv_roped[i]
 
         return q
 

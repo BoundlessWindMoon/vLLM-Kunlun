@@ -18,6 +18,12 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 
 from vllm_kunlun.ops.fp8 import dequantize_fp8_blocks
 
+import os as _os
+# FP8 MoE dequant-weight cache. OFF by default: caching all experts in
+# BF16 can double MoE weight memory (256 experts) and OOM. Enable only
+# after validating headroom on a real FP8 run: KUNLUN_MOE_WEIGHT_CACHE=1
+_MOE_WEIGHT_CACHE = _os.environ.get("KUNLUN_MOE_WEIGHT_CACHE", "0") == "1"
+
 
 @CustomOp.register_oot(name="UnquantizedFusedMoEMethod")
 class KunlunUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -140,16 +146,32 @@ class KunlunFp8MoEMethod(Fp8MoEMethod):
         return None
 
     def _expert_weights(self, layer, expert_id):
+        # Optional cache of dequantized BF16 expert weights (static after
+        # loading). Avoids re-dequantizing block-FP8 weights every step.
+        # Gated by KUNLUN_MOE_WEIGHT_CACHE to avoid OOM by default.
+        cache = None
+        if _MOE_WEIGHT_CACHE:
+            cache = getattr(layer, "_kunlun_moe_bf16_cache", None)
+            if cache is None:
+                cache = {}
+                layer._kunlun_moe_bf16_cache = cache
+            hit = cache.get(expert_id)
+            if hit is not None:
+                return hit
         w13_scale = getattr(layer, f"w13_{self.weight_scale_name}")[expert_id]
         w2_scale = getattr(layer, f"w2_{self.weight_scale_name}")[expert_id]
-        return (
-            dequantize_fp8_blocks(layer.w13_weight[expert_id], w13_scale).to(
-                layer.w13_weight.device
-            ),
-            dequantize_fp8_blocks(layer.w2_weight[expert_id], w2_scale).to(
-                layer.w2_weight.device
-            ),
+        w13 = dequantize_fp8_blocks(layer.w13_weight[expert_id], w13_scale).to(
+            layer.w13_weight.device
         )
+        w2 = dequantize_fp8_blocks(layer.w2_weight[expert_id], w2_scale).to(
+            layer.w2_weight.device
+        )
+        if cache is not None:
+            try:
+                cache[expert_id] = (w13, w2)
+            except Exception:
+                pass
+        return (w13, w2)
 
     def apply(
         self,
