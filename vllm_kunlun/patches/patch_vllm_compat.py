@@ -1,46 +1,27 @@
 """
-vLLM Compatibility Patch Script for PyTorch 2.5.1
-==================================================
+vLLM Compatibility Patch Script
+================================
 
-Why are these patches necessary?
---------------------------------
-vLLM (v0.15.x) was developed and tested against newer versions of PyTorch
-(2.7+), which introduced several API changes that are NOT available in
-PyTorch 2.5.1. Running vLLM on PyTorch 2.5.1 without these patches will
-result in AttributeError or TypeError exceptions at runtime.
+Applies site-packages patches to upstream vLLM for Kunlun platform
+compatibility. These are source-level patches (not monkey-patches) that
+modify installed vLLM files to add missing model config registrations
+and work around API differences.
 
-Specifically, the following incompatibilities exist:
-
-1. `torch._functorch.config.bundled_autograd_cache` — This configuration
-   option was introduced in PyTorch 2.7+. It does not exist in PyTorch
-   2.5.1, so any code referencing it (either as a direct attribute or via
-   `torch._functorch.config.patch(...)`) will raise an AttributeError.
-
-2. `patched_inline_call(self_: Any)` signature — The inline call hook
-   signature changed between PyTorch versions. In PyTorch 2.5.1, it
-   expects `(parent, func, args, kwargs)` rather than `(self_: Any)`.
-
-3. `torch.Size(...)` constructor — In certain compilation contexts under
-   PyTorch 2.5.1, `torch.Size()` does not work correctly during tracing.
-   Using `torch.empty().size` is a compatible workaround.
-
-4. `list[int]` type hint — Python 3.10 supports `list[int]` in type
-   annotations, but certain runtime introspection paths (especially
-   within torch.compile / FX tracing) may fail to resolve built-in
-   generic aliases. Using `typing.List[int]` avoids this.
+Active patches:
+  8. Register Qwen3.5 model config in vllm/transformers_utils/config.py
+  9. Register Qwen3.5Config in vllm/transformers_utils/configs/__init__.py
+ 10. Add backend="torch_native" to xgr.apply_token_bitmask_inplace call
 
 When should these patches be removed?
 --------------------------------------
-These patches are TEMPORARY workarounds for PyTorch 2.5.1 compatibility.
-They should be REMOVED once the environment is upgraded to PyTorch 2.9+,
-where all referenced APIs are stable and available. Keeping these patches
-on PyTorch 2.9+ may cause unexpected behavior.
+Each patch targets a specific vLLM version gap. Remove individual patches
+as their fixes land upstream or as the target vLLM version advances.
 
 Usage:
 ------
-    python patch_torch251.py           # Apply all patches
-    python patch_torch251.py --dry-run # Preview changes without modifying files
-    python patch_torch251.py --revert  # Restore all files from .bak backups
+    python patch_vllm_compat.py           # Apply all patches
+    python patch_vllm_compat.py --dry-run # Preview changes without modifying files
+    python patch_vllm_compat.py --revert  # Restore all files from .bak backups
 """
 
 import os
@@ -510,7 +491,7 @@ def main():
     )
     if not dry_run and results["success"] > 0:
         print("  Original files backed up as .bak")
-        print("  To revert: python patch_torch251.py --revert")
+        print("  To revert: python patch_vllm_compat.py --revert")
     print("=" * 64)
 
     # Exit with non-zero code if any patch failed

@@ -100,11 +100,19 @@ _logged_routing_metadata = False
 
 
 class KunlunFp8MoEMethod(Fp8MoEMethod):
-    """Correctness-only FP8 MoE fallback for Kunlun.
+    """Correctness-oriented FP8 MoE method for Kunlun.
 
-    Selected expert weights are dequantized on CPU and executed with BF16
-    linear layers. This path is intentionally not a production kernel.
+    Selected expert weights are dequantized (block FP8 -> BF16) and executed
+    with BF16 linear layers in a per-expert loop. This favours correctness and
+    simplicity over throughput; a fused on-device FP8 MoE kernel is the intended
+    future optimization.
+
+    Idempotency marker _kunlun_fp8_moe lets the plugin post-import hook in
+    vllm_kunlun/__init__.py detect that upstream Fp8MoEMethod has
+    already been replaced with this class.
     """
+
+    _kunlun_fp8_moe = True
 
     def __init__(self, quant_config, layer):
         FusedMoEMethodBase.__init__(self, layer.moe_config)
@@ -187,8 +195,8 @@ class KunlunFp8MoEMethod(Fp8MoEMethod):
         return output.view_as(x)
 
 
-# Importing this module is the fallback registration point. This also resolves
-# the case where upstream fp8 imported this module before the plugin hook ran.
-import vllm.model_executor.layers.quantization.fp8 as _upstream_fp8
-
-_upstream_fp8.Fp8MoEMethod = KunlunFp8MoEMethod
+# NOTE: The replacement of upstream Fp8MoEMethod with KunlunFp8MoEMethod
+# is performed by the centralized post-import hook in vllm_kunlun/__init__.py
+# (target: vllm.model_executor.layers.quantization.fp8), consistent with the
+# rest of the plugin's patching architecture. Importing this module no longer
+# has a registration side effect.

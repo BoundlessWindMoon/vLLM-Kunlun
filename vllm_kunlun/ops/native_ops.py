@@ -19,7 +19,7 @@ def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 
 
 # ============================================================
-# 1. causal_conv1d_update — decode 路径 conv1d
+# 1. causal_conv1d_update - decode-path conv1d
 # ============================================================
 def native_causal_conv1d_update(
     x: torch.Tensor,  # [N, D] (after unsqueeze→[N,1,D])
@@ -69,7 +69,7 @@ def native_causal_conv1d_update(
 
 
 # ============================================================
-# 2. causal_conv1d_fn — prefill 路径 conv1d
+# 2. causal_conv1d_fn - prefill-path conv1d
 # ============================================================
 def native_causal_conv1d_fn(
     x: torch.Tensor,  # [total_tokens, D]

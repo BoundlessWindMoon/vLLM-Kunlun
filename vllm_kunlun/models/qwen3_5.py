@@ -420,9 +420,9 @@ class Qwen3_5Model(Qwen3NextModel):
                 break
             else:
                 is_expert_weight = False
-                # gate_up_proj 是 gate+up 两部分合并存储的，需要先切成两半分别加载
+                # gate_up_proj stores gate+up concatenated; split into halves to load
                 if "experts.gate_up_proj" in name:
-                    # 找到对应的 w13_weight param 路径
+                    # locate the corresponding w13_weight param path
                     w13_name = name.replace(
                         "experts.gate_up_proj", "experts.routed_experts.w13_weight"
                     )
@@ -433,15 +433,15 @@ class Qwen3_5Model(Qwen3NextModel):
                             f"Parameter {w13_name} not found in params_dict, skip loading"
                         )
                         continue
-                    # 沿 dim=-2 切成两半：w1=gate, w3=up
+                    # split along dim=-2 into w1=gate, w3=up
                     w1_weight, w3_weight = loaded_weight.chunk(2, dim=-2)
                     param = params_dict[w13_name]
                     weight_loader = param.weight_loader
-                    # 加载 w1（gate）
+                    # load w1 (gate)
                     weight_loader(
                         param, w1_weight, w13_name, shard_id="w1", expert_id=0
                     )
-                    # 加载 w3（up）
+                    # load w3 (up)
                     weight_loader(
                         param, w3_weight, w13_name, shard_id="w3", expert_id=0
                     )

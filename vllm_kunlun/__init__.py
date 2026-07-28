@@ -222,6 +222,28 @@ _register_post_import_hook(
 )
 
 
+# --- hook 5b: replace upstream Fp8MoEMethod with Kunlun correctness-fallback ---
+# Upstream Fp8MoEMethod has no Kunlun-compatible kernel path; we substitute
+# KunlunFp8MoEMethod which dequantizes selected FP8 experts to BF16.
+def _fp8_moe_method_applied(mod):
+    cls = getattr(mod, "Fp8MoEMethod", None)
+    return cls is None or getattr(cls, "_kunlun_fp8_moe", False)
+
+
+def _fp8_moe_method_apply(mod):
+    if not hasattr(mod, "Fp8MoEMethod"):
+        return
+    from vllm_kunlun.ops.fused_moe.layer import KunlunFp8MoEMethod
+    mod.Fp8MoEMethod = KunlunFp8MoEMethod
+
+
+_register_post_import_hook(
+    "vllm.model_executor.layers.quantization.fp8",
+    _fp8_moe_method_applied,
+    _fp8_moe_method_apply,
+)
+
+
 # --- hook 6: Worker._maybe_get_memory_pool_context -----------------------
 # vllm 0.25.1 _maybe_get_memory_pool_context() gates on is_cuda_alike() /
 # is_xpu(). KunlunPlatform is OOT so neither returns True, causing it to
@@ -742,8 +764,10 @@ def _v4_attention_alias_apply(mod):
         # q: [N, H, 512], kv: [N, 512]
         num_tokens = q.shape[0]
         n_heads = q.shape[1] if q.ndim == 3 else 1
+        # DeepSeek-V4 MLA constants: kv_lora_rank=512, qk_rope_head_dim=64.
+        # These match the fused op signature which is model-specific.
         head_dim = 512
-        rope_dim = 64  # last 64 dims get RoPE
+        rope_dim = 64
 
         # Q: per-head RMSNorm (no weight)
         if q.ndim == 3:
@@ -1518,7 +1542,10 @@ def _custom_import(module_name, globals=None, locals=None, fromlist=(), level=0)
                     if full in _MODULE_MAPPINGS:
                         _preload_mapped(full)
     except Exception:
-        pass
+        logging.getLogger("vllm_kunlun").debug(
+            "[KunlunPlugin] _custom_import preload skipped for %s", module_name,
+            exc_info=True,
+        )
 
     result = OLD_IMPORT_HOOK(
         module_name, globals=globals, locals=locals, fromlist=fromlist, level=level

@@ -382,12 +382,21 @@ class KunlunPlatform(Platform):
     def manual_seed_all(cls, seed: int) -> None:
         """
         Set RNG seed across all Kunlun devices.
+
+        The CUDA branch is a best-effort call: on some Kunlun torch_xmlir
+        builds the CUDA-compat RNG helper is unavailable, and seed setting on
+        that layer is not required for correctness (the primary generator is
+        seeded by torch.manual_seed above).
         """
         torch.manual_seed(seed)
         try:
             torch.cuda.manual_seed_all(seed)
         except Exception:
-            pass
+            import logging
+            logging.getLogger("vllm_kunlun").debug(
+                "manual_seed_all: torch.cuda.manual_seed_all unavailable",
+                exc_info=True,
+            )
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
