@@ -1,7 +1,5 @@
 #
-# Copyright (c) 2026 Baidu, Inc. All Rights Reserved.
-# Author: Yue Jun
-# Email: liwei157@baidu.com, tangshiwen@baidu.com
+# Copyright (c) 2025 Baidu, Inc. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -36,4 +34,4 @@ def _forward_native(self, x: torch.Tensor) -> torch.Tensor:
 if not getattr(_upstream_cls, "_kunlun_silu_and_mul_patched", False):
     _upstream_cls.forward_native = _forward_native
     _upstream_cls._kunlun_silu_and_mul_patched = True
-    logger.info("[KunlunPlugin] SiluAndMul patched in vllm_kunlun/ops/activations.py")
+    logger.info("[KunlunPlugin] SiluAndMul patched in vllm_kunlun/ops/activation.py")
