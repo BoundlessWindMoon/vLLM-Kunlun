@@ -359,6 +359,54 @@ def flash_mla_sparse_prefill(
     """
     s_q, h_q, d_qk = q.shape
 
+    # [kunlun-patch] 3D-kv naive PyTorch MLA fallback
+    #
+    # DSv4 nvidia._forward_prefill calls this wrapper with
+    #   kv     = kv_workspace.view(-1, 1, d_qk)   # 3-D
+    #   indices= combined_indices.unsqueeze(1)    # [s_q, 1, topk]
+    #   topk_length = combined_lens
+    # The kunlun sparse_prefill_fwd_opt kernel asserts kv.dim() == 2 and
+    # historically rejected this V4 layout on Kunlun, so we fall back to a
+    # naive PyTorch MLA attention over the gathered bf16 workspace. This
+    # matches the source-patched implementation that produced tokens on the
+    # old pod. The 2-D fast path (V3.2 indexer sparse prefill) is unchanged.
+    if kv.dim() == 3:
+        import torch as _torch
+        d_qk_v = q.shape[-1]
+        s_q_v = q.shape[0]
+        h_q_v = q.shape[1]
+        if out is None:
+            out = _torch.zeros(
+                [s_q_v, h_q_v, d_v], dtype=q.dtype, device=q.device
+            )
+        kv_flat = kv.reshape(-1, d_qk_v)
+        idx2d = indices.reshape(s_q_v, -1)
+        kv_lora_rank = d_v
+        rope_dim = d_qk_v - kv_lora_rank
+        lens = topk_length
+        for _t in range(s_q_v):
+            valid = int(lens[_t].item()) if lens is not None else idx2d.shape[1]
+            if valid <= 0:
+                continue
+            vi = idx2d[_t, :valid].long().clamp(0, kv_flat.shape[0] - 1)
+            kvg = kv_flat[vi].float()
+            kv_c = kvg[:, :kv_lora_rank]
+            kv_r = kvg[:, kv_lora_rank:kv_lora_rank + rope_dim]
+            q_tok = q[_t].float()
+            q_c = q_tok[:, :kv_lora_rank]
+            q_r = q_tok[:, kv_lora_rank:kv_lora_rank + rope_dim]
+            scores = (q_c @ kv_c.T + q_r @ kv_r.T) * sm_scale
+            w = _torch.softmax(scores, dim=-1)
+            ao = w @ kv_c
+            out[_t, :, :kv_lora_rank] = ao.to(out.dtype)
+        max_logits = _torch.zeros(
+            [s_q_v, h_q_v], dtype=_torch.float32, device=q.device
+        )
+        lse = _torch.zeros(
+            [s_q_v, h_q_v], dtype=_torch.float32, device=q.device
+        )
+        return out, max_logits, lse
+
     if out is None:
         out = torch.zeros([s_q, h_q, d_v], dtype=q.dtype, device=q.device)
     max_logits = torch.zeros([s_q, h_q], dtype=torch.float32, device=q.device)
