@@ -1,5 +1,13 @@
 import torch
 
+try:
+    import xspeedgate_ops  # noqa: F401  registers torch.ops.xspeedgate_ops
+    _HAS_XSG_DEQUANT_FP8_BLOCKS = hasattr(
+        torch.ops.xspeedgate_ops, "dequantize_fp8_blocks"
+    )
+except Exception:
+    _HAS_XSG_DEQUANT_FP8_BLOCKS = False
+
 
 _FP8_BLOCK_SIZE = 128
 
@@ -48,8 +56,14 @@ def fused_indexer_q_rope_quant_kunlun(
 def dequantize_fp8_blocks(weight, weight_scale):
     """Dequantize a block-scaled FP8 matrix to BF16.
 
-    fp8->bf16 cast must go through CPU (Kunlun XPU copy_kernel doesn't support it),
-    but scale multiply is done on-device to minimize PCIe traffic.
+    Fast path: fully on-device XPU kernel
+    ``torch.ops.xspeedgate_ops.dequantize_fp8_blocks``, which fuses fp8->bf16
+    decode and per-block scale multiply in a single kernel launch (no PCIe
+    round-trip). Requires ``weight`` to be contiguous and on XPU.
+
+    Fallback: original CPU-cast path (fp8->bf16 cast on host, scale multiply
+    back on device). Used when the fast op is unavailable, the weight lives on
+    CPU, or the weight is only transposed-contiguous.
     """
     n, k = weight.shape
     assert n % _FP8_BLOCK_SIZE == 0
@@ -58,8 +72,19 @@ def dequantize_fp8_blocks(weight, weight_scale):
     k_blocks = k // _FP8_BLOCK_SIZE
     assert weight_scale.shape[0] >= n_blocks
     assert weight_scale.shape[1] >= k_blocks
+
+    # ---- fast path: on-device fused decode + block scale ----
+    if (
+        _HAS_XSG_DEQUANT_FP8_BLOCKS
+        and weight.is_contiguous()
+        and weight.device.type != "cpu"
+        and weight_scale.device == weight.device
+        and weight_scale.dtype == torch.float32
+    ):
+        return torch.ops.xspeedgate_ops.dequantize_fp8_blocks(weight, weight_scale)
+
+    # ---- fallback: CPU round-trip cast + on-device scale multiply ----
     weight_scale = weight_scale[:n_blocks, :k_blocks]
-    # fp8->bf16 cast on CPU (XPU doesn't support this cast), then back to device
     device = weight.device
     if weight.is_contiguous():
         weight_bf16 = weight.cpu().to(torch.bfloat16).to(device)
@@ -69,7 +94,6 @@ def dequantize_fp8_blocks(weight, weight_scale):
     weight_bf16 = weight_bf16.view(
         n_blocks, _FP8_BLOCK_SIZE, k_blocks, _FP8_BLOCK_SIZE
     )
-    # Scale multiply on-device (avoids sending the large result over PCIe again)
     weight_bf16 = weight_bf16 * weight_scale.to(torch.bfloat16).view(
         n_blocks, 1, k_blocks, 1
     )

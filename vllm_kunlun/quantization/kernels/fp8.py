@@ -9,6 +9,8 @@ from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
 )
 
+from vllm_kunlun.ops.fp8 import dequantize_fp8_blocks
+
 
 _FP8_BLOCK_SIZE = 128
 
@@ -24,31 +26,14 @@ class _KunlunFp8BlockDequantFallback:
             weight_scale = params.weight_scale
         assert weight_scale is not None
 
-        # The fallback keeps checkpoint layout [N, K] instead of applying the
-        # Cutlass [K, N] transpose. Model-sized FP8 casts are unavailable on
-        # Kunlun, so dequantize one layer at a time on CPU.
-        n, k = weight.shape
-        assert n % _FP8_BLOCK_SIZE == 0
-        assert k % _FP8_BLOCK_SIZE == 0
-        n_blocks = n // _FP8_BLOCK_SIZE
-        k_blocks = k // _FP8_BLOCK_SIZE
-        assert weight_scale.shape[0] >= n_blocks
-        assert weight_scale.shape[1] >= k_blocks
-        weight_scale = weight_scale[:n_blocks, :k_blocks]
-        if weight.is_contiguous():
-            weight_bf16 = weight.cpu().to(torch.bfloat16)
-        else:
-            assert weight.ndim == 2 and weight.t().is_contiguous()
-            weight_bf16 = (
-                weight.t().cpu().to(torch.bfloat16).t().contiguous()
-            )
-        weight_bf16 = weight_bf16.view(
-            n_blocks, _FP8_BLOCK_SIZE, k_blocks, _FP8_BLOCK_SIZE
-        )
-        weight_bf16 = weight_bf16 * weight_scale.cpu().to(torch.bfloat16).view(
-            n_blocks, 1, k_blocks, 1
-        )
-        weight_bf16 = weight_bf16.reshape(n, k).to(x.device)
+        # Converge onto the single block-scaled dequant seam
+        # (vllm_kunlun.ops.fp8.dequantize_fp8_blocks): it prefers the fused
+        # on-device XPU kernel (fp8->bf16 decode + per-block scale in one
+        # launch, no PCIe round-trip) and only degrades to the CPU cast when
+        # that op is unavailable / the weight is not on-device. Same [N, K]
+        # block semantics as the previous inline CPU path; this removes the
+        # per-forward device->host->device round-trip that dominated profiles.
+        weight_bf16 = dequantize_fp8_blocks(weight, weight_scale).to(x.device)
         if bias is not None:
             bias = bias.to(torch.bfloat16)
         return F.linear(x.to(torch.bfloat16), weight_bf16, bias)

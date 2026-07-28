@@ -1441,11 +1441,67 @@ def _hash_topk_applied(mod):
     )
 
 
-def _hash_topk_apply(mod):
-    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
-        _topk_softplus_sqrt_torch,
-    )
+def _kunlun_sqrt_softplus_scores(gating_output):
+    """sqrt(softplus(x)) via the on-device XSpeedGate act_sqrt_softplus op.
 
+    Numerically equivalent to ``torch.sqrt(F.softplus(gating_output.float()))``
+    (the community reference), but fused into a single XPU kernel launch on the
+    router hot path. Falls back to the torch expression if the op is missing or
+    raises (e.g. unexpected dtype/device)."""
+    import torch
+    x = gating_output.float()
+    op = getattr(torch.ops.xspeedgate_ops, "act_sqrt_softplus", None)
+    if op is not None:
+        try:
+            return op(x)
+        except Exception:
+            pass
+    import torch.nn.functional as F
+    return torch.sqrt(F.softplus(x))
+
+
+def _kunlun_topk_softplus_sqrt_accel(
+    topk_weights,
+    topk_indices,
+    token_expert_indices,
+    gating_output,
+    renormalize=False,
+    e_score_correction_bias=None,
+    input_tokens=None,
+    hash_indices_table=None,
+    routed_scaling_factor=1.0,
+):
+    """Kunlun-accelerated drop-in for ``_topk_softplus_sqrt_torch``.
+
+    Same signature and semantics as the community router fallback; only the
+    sqrt(softplus) score computation is offloaded to ``act_sqrt_softplus``."""
+    import torch
+
+    scores = _kunlun_sqrt_softplus_scores(gating_output)
+    if e_score_correction_bias is not None:
+        scores_for_choice = scores + e_score_correction_bias.float()
+    else:
+        scores_for_choice = scores
+    topk = topk_weights.shape[-1]
+    if hash_indices_table is not None and input_tokens is not None:
+        expert_ids = hash_indices_table[input_tokens.long()]
+        topk_indices.copy_(expert_ids)
+        weights = scores.gather(1, expert_ids.long())
+    else:
+        _, indices = torch.topk(scores_for_choice, k=topk, dim=-1)
+        topk_indices.copy_(indices)
+        weights = scores.gather(1, indices)
+    if renormalize:
+        weights = weights / (weights.sum(dim=-1, keepdim=True).clamp(min=1e-20))
+    topk_weights.copy_(weights * routed_scaling_factor)
+    return topk_weights, topk_indices
+
+
+_kunlun_topk_softplus_sqrt_accel._kunlun_hash_fallback = True
+_kunlun_topk_softplus_sqrt_accel._kunlun_sqrt_softplus_accel = True
+
+
+def _hash_topk_apply(mod):
     def _kunlun_topk_hash_softplus_sqrt(
         topk_weights,
         topk_indices,
@@ -1457,7 +1513,15 @@ def _hash_topk_apply(mod):
         input_tokens=None,
         hash_indices_table=None,
     ):
-        _topk_softplus_sqrt_torch(
+        # Late binding: prefer the accelerated router fn if the router module
+        # has already been patched, else fall back to the community torch impl.
+        try:
+            from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (  # noqa: E501
+                _topk_softplus_sqrt_torch as _rt,
+            )
+        except Exception:
+            _rt = _kunlun_topk_softplus_sqrt_accel
+        _rt(
             topk_weights,
             topk_indices,
             token_expert_indices,
@@ -1483,21 +1547,92 @@ _register_post_import_hook(
 def _hash_router_applied(mod):
     return getattr(
         getattr(mod, "vllm_topk_softplus_sqrt", None),
-        "_kunlun_hash_fallback",
+        "_kunlun_sqrt_softplus_accel",
         False,
     )
 
 
 def _hash_router_apply(mod):
-    fn = mod._topk_softplus_sqrt_torch
-    fn._kunlun_hash_fallback = True
-    mod.vllm_topk_softplus_sqrt = fn
+    # Replace the community sqrt(softplus) router with the Kunlun-accelerated
+    # variant on BOTH the reference symbol and the dispatched entry point, so
+    # any late-binding lookup of ``_topk_softplus_sqrt_torch`` also picks it up.
+    mod._topk_softplus_sqrt_torch = _kunlun_topk_softplus_sqrt_accel
+    mod.vllm_topk_softplus_sqrt = _kunlun_topk_softplus_sqrt_accel
 
 
 _register_post_import_hook(
     "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router",
     _hash_router_applied,
     _hash_router_apply,
+)
+
+
+# --- Kunlun XPU device-kernel profiling bridge -------------------------------
+# vLLM /start_profile only drives torch.profiler (ProfilerActivity.CUDA), which
+# on Kunlun captures HOST-side ops only (no device kernel timeline). The Kunlun
+# XPU kernel timeline is produced by the XRE xprofiler daemon, which each worker
+# connects to via torch_xmlir._XMLIRC._xpu_profiler_start()/_xpu_profiler_stop()
+# (the daemon must be running in the worker CWD so ./xpu-prof.sock is found).
+# We wrap TorchProfilerWrapper._start/_stop so the existing HTTP profile window
+# also drives the device-side capture. Idempotent + best-effort (never breaks
+# the host profiler if the daemon is absent).
+def _xprof_bridge_applied(mod):
+    w = getattr(mod, "TorchProfilerWrapper", None)
+    return bool(w) and getattr(w._start, "_kunlun_xprof_bridge", False)
+
+
+def _xprof_bridge_apply(mod):
+    w = getattr(mod, "TorchProfilerWrapper", None)
+    if w is None:
+        return
+    _orig_start = w._start
+    _orig_stop = w._stop
+
+    def _start(self):
+        _orig_start(self)
+        if getattr(self, "local_rank", 0) != 0:
+            return
+        try:
+            from torch_xmlir import _XMLIRC as _C
+            rc = _C._xpu_profiler_start()
+            import vllm.profiler.wrapper as _wm
+            _wm.logger.info("[kunlun-xprof] _xpu_profiler_start rc=%s", rc)
+        except Exception as e:  # noqa: BLE001
+            try:
+                import vllm.profiler.wrapper as _wm
+                _wm.logger.warning("[kunlun-xprof] start bridge failed: %s", e)
+            except Exception:
+                pass
+
+    def _stop(self):
+        # Stop device capture FIRST so the daemon flushes its trace, then let
+        # the host torch profiler serialize its own trace. rank 0 only.
+        if getattr(self, "local_rank", 0) != 0:
+            _orig_stop(self)
+            return
+        try:
+            from torch_xmlir import _XMLIRC as _C
+            rc = _C._xpu_profiler_stop()
+            import vllm.profiler.wrapper as _wm
+            _wm.logger.info("[kunlun-xprof] _xpu_profiler_stop rc=%s", rc)
+        except Exception as e:  # noqa: BLE001
+            try:
+                import vllm.profiler.wrapper as _wm
+                _wm.logger.warning("[kunlun-xprof] stop bridge failed: %s", e)
+            except Exception:
+                pass
+        _orig_stop(self)
+
+    _start._kunlun_xprof_bridge = True
+    _stop._kunlun_xprof_bridge = True
+    w._start = _start
+    w._stop = _stop
+
+
+_register_post_import_hook(
+    "vllm.profiler.wrapper",
+    _xprof_bridge_applied,
+    _xprof_bridge_apply,
 )
 
 
