@@ -1702,10 +1702,16 @@ def _compressor_save_applied(mod):
 def _compressor_save_apply(mod):
     import torch
 
-    def save_partial_states(
-        kv, score, ape, positions, state_cache, slot_mapping,
-        block_size, state_width, compress_ratio, pdl_kwargs=None,
-    ):
+    try:
+        import kunlun_ops as _k
+        _HAS_NATIVE_SPS = hasattr(_k, "save_partial_states")
+    except Exception:  # noqa: BLE001
+        _HAS_NATIVE_SPS = False
+
+    _sps_warned = [False]
+
+    def _torch_save(kv, score, ape, positions, state_cache, slot_mapping,
+                    block_size, state_width, compress_ratio):
         head_size = kv.shape[-1]
         valid_mask = slot_mapping >= 0
         if not valid_mask.any():
@@ -1720,10 +1726,37 @@ def _compressor_save_apply(mod):
         score_with_ape = score[valid_indices] + ape[ape_rows]
         state_cache[block_idx, pos_in_block, state_width:state_width + head_size] = score_with_ape
 
+    def save_partial_states(
+        kv, score, ape, positions, state_cache, slot_mapping,
+        block_size, state_width, compress_ratio, pdl_kwargs=None,
+    ):
+        # Prefer native kunlun_ops.save_partial_states. Native arg order (per
+        # docstring): kv, score, ape, positions, slot_mapping, state_cache,
+        # block_size, state_width, compress_ratio. Native does inplace fp32
+        # writes to state_cache; falls back to torch on any failure.
+        if _HAS_NATIVE_SPS:
+            try:
+                import kunlun_ops
+                kunlun_ops.save_partial_states(
+                    kv, score, ape, positions, slot_mapping, state_cache,
+                    block_size, state_width, compress_ratio,
+                )
+                return
+            except Exception as e:  # noqa: BLE001
+                if not _sps_warned[0]:
+                    logging.getLogger("vllm_kunlun").warning(
+                        "native save_partial_states failed (%s); "
+                        "falling back to torch save_partial_states for the "
+                        "rest of the run", e)
+                    _sps_warned[0] = True
+        _torch_save(kv, score, ape, positions, state_cache, slot_mapping,
+                    block_size, state_width, compress_ratio)
+
     mod.save_partial_states = save_partial_states
     mod._kunlun_compressor_ops_patched = True
     logging.getLogger("vllm_kunlun").info(
-        "[KunlunPlugin] patched V4 save_partial_states (PyTorch fallback)"
+        "[KunlunPlugin] patched V4 save_partial_states "
+        "(native=%s; torch fallback armed)", _HAS_NATIVE_SPS,
     )
 
 
