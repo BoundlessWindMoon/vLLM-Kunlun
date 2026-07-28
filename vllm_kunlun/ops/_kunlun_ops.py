@@ -467,34 +467,6 @@ class KunlunOps:
             )
             return ouput
         else:
-            # from vllm.forward_context import get_forward_context
-            # forward_context = get_forward_context()
-            # attn_metadata: AttentionMetadata = forward_context.attn_metadata
-            # prefix = "model.layers.0.linear_attn"
-            # if attn_metadata is not None:
-            #     attn_metadata = attn_metadata[prefix]
-
-            # if attn_metadata is None or attn_metadata.num_prefills > 0 or :
-            # if M * moe_top_k < 400:
-            #     sorted_tokens_idx, sorted_tokens_num_lod, moe_expand = (
-            #         torch.ops.xspeedgate_ops.moe_pre_small(
-            #             topk_ids, global_num_experts, False, False, hidden_states
-            #         )
-            #     )
-            #     experts_num_lod = torch.ops.xspeedgate_ops.moe_active_expert_balance(
-            #         topk_ids, global_num_experts, False
-            #     )
-            #     out = torch.ops.xspeedgate_ops.fused_moe(
-            #         hidden_states,
-            #         w1,
-            #         w2,
-            #         normed_score.to(hidden_states.dtype),
-            #         sorted_tokens_num_lod,
-            #         sorted_tokens_idx,
-            #         experts_num_lod,
-            #     )
-            #     return out.sum(1)
-
             # Allocate two shared workspaces for the large temporary buffers
             # used by the preprocess, W1, activation, and W2 stages.
             y_numel = M * moe_top_k * w1.shape[1]
@@ -502,7 +474,7 @@ class KunlunOps:
             out1_numel = M * moe_top_k * (w1.shape[1] // 2)
             moe_expand_numel = M * moe_top_k * N
 
-            # NOTE(2026-XX): the fused `moe_fc(act="SWISH_GLU")` kernel
+            # NOTE: the fused `moe_fc(act="SWISH_GLU")` kernel
             # produces incorrect output across all M >= 1024 (verified by
             # standalone repro: kernel rel-err ~2000% vs fp32 reference,
             # while `moe_fc(act=None) + silu_and_mul` matches reference at
@@ -510,7 +482,7 @@ class KunlunOps:
             # concurrent "garbled output" symptom: concurrent requests
             # batch up to M >= 1024 and hit the broken fused path. Until
             # the kernel team fixes SWISH_GLU, always use the act=None +
-            # explicit silu_and_mul path. Repro: .comate/test_fused_moe_compare.py
+            # explicit silu_and_mul path.
             #
             # Live ranges (act=None path, all M):
             #   workspace_a: (moe_expand if M*top_k > 768) -> out1

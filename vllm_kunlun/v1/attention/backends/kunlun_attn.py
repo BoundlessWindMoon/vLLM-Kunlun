@@ -844,9 +844,7 @@ class KunlunAttentionImpl(AttentionImpl[KunlunMetadata]):
             #   score = Q @ K^T * (1/sqrt(d)) * alpha
             # We want: score = Q @ K^T * self.scale
             # So: alpha = self.scale * sqrt(d) = self.scale / (1/sqrt(d))
-            # import math
 
-            # _prefill_alpha = self.scale * math.sqrt(self.head_size)
 
             # For hybrid/packed attention, Kunlun kernels assume contiguous
             # block stride. Scale logical block ids to match the actual

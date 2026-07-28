@@ -9,7 +9,6 @@ from typing import Any
 import torch
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
-from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -19,61 +18,11 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState
 from vllm.v1.worker.lora_model_runner_mixin import GPUInputBatch
 
 
-@triton.jit
-def batch_memcpy_kernel(src_ptrs, dst_ptrs, sizes, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(0)
-
-    src_ptr = tl.load(src_ptrs + pid)
-    dst_ptr = tl.load(dst_ptrs + pid)
-    size = tl.load(sizes + pid)
-
-    offsets = tl.arange(0, BLOCK_SIZE)
-    for i in range(0, size, BLOCK_SIZE):
-        mask = (i + offsets) < size
-
-        curr_src_ptr = (src_ptr + i + offsets).to(tl.pointer_type(tl.uint8))
-        curr_dst_ptr = (dst_ptr + i + offsets).to(tl.pointer_type(tl.uint8))
-
-        data = tl.load(curr_src_ptr, mask=mask)
-        tl.store(curr_dst_ptr, data, mask=mask)
-
-
 def batch_memcpy(src_ptrs, dst_ptrs, sizes):
     batch = src_ptrs.shape[0]
     assert dst_ptrs.shape[0] == batch
     assert sizes.shape[0] == batch
     torch.ops.xspeedgate_ops.batch_memcpy(src_ptrs, dst_ptrs, sizes)
-
-
-#     grid = (batch,)
-#     BLOCK_SIZE = 1024
-#     batch_memcpy_kernel[grid](src_ptrs, dst_ptrs, sizes, BLOCK_SIZE=BLOCK_SIZE)
-
-# def _make_uint8_view_from_ptr(ptr: int, size: int, device: torch.device) -> torch.Tensor:
-#    storage = torch._C._construct_storage_from_data_pointer(ptr, device, size)
-#    tensor = torch.empty(0, dtype=torch.uint8, device=device)
-#    return tensor.set_(storage, 0, (size,), (1,))
-
-
-# def batch_memcpy(src_ptrs, dst_ptrs, sizes):
-#    batch = src_ptrs.shape[0]
-#    assert dst_ptrs.shape[0] == batch
-#    assert sizes.shape[0] == batch
-#    if batch == 0:
-#        return
-#
-#    device = src_ptrs.device
-#    src_ptrs_cpu = src_ptrs.detach().cpu().tolist()
-#    dst_ptrs_cpu = dst_ptrs.detach().cpu().tolist()
-#    sizes_cpu = sizes.detach().cpu().tolist()
-#
-#    for src_ptr, dst_ptr, size in zip(src_ptrs_cpu, dst_ptrs_cpu, sizes_cpu):
-#        if size <= 0 or src_ptr == dst_ptr:
-#            continue
-#        src = _make_uint8_view_from_ptr(src_ptr, size, device)
-#        dst = _make_uint8_view_from_ptr(dst_ptr, size, device)
-#        dst.copy_(src, non_blocking=True)
-
 
 def get_mamba_groups(kv_cache_config: KVCacheConfig) -> tuple[list[int], MambaSpec]:
     mamba_group_ids: list[int] = []

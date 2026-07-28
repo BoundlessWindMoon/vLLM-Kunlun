@@ -42,7 +42,6 @@ _MODULE_MAPPINGS = {
     "vllm.v1.sample.rejection_sampler": "vllm_kunlun.v1.sample.rejection_sampler",
     "vllm.attention.ops.merge_attn_states": "vllm_kunlun.ops.attention.merge_attn_states",
     "vllm.v1.worker.mamba_utils": "vllm_kunlun.v1.worker.mamba_utils",
-    # "vllm.v1.worker.gpu_model_runner": "vllm_kunlun.v1.worker.gpu_model_runner",
 }
 
 
@@ -943,84 +942,9 @@ def _v4_model_mhc_apply(mod):
             ):
                 __original_init(self, *args, **kwargs)
                 _patch_rmsnorm_instances(self)
-                import os
-                import torch
-                if os.getenv("VLLM_KUNLUN_V4_CAPTURE") != "1":
-                    return
-                if self.__class__.__name__ != "DeepseekV4ForCausalLM":
-                    return
-                layers = [(name, child) for name, child in self.named_modules()
-                          if child.__class__.__name__ == "DeepseekV4DecoderLayer"]
-                for name, child in layers:
-                    @torch.compiler.disable
-                    def _capture(_module, _inputs, output, *, _name=name):
-                        tensor = output[0] if isinstance(output, tuple) else output
-                        if not isinstance(tensor, torch.Tensor):
-                            return
-                        if tensor.ndim < 2 or not 1 < tensor.shape[0] <= 128:
-                            return
-                        value = tensor.detach().float()
-                        logging.getLogger("vllm_kunlun").info(
-                            "[V4Capture] %s shape=%s dtype=%s mean=%g rms=%g absmax=%g finite=%s",
-                            _name, tuple(tensor.shape), tensor.dtype,
-                            value.mean().item(), value.square().mean().sqrt().item(),
-                            value.abs().max().item(),
-                            bool(torch.isfinite(value).all().item()),
-                        )
-                    @torch.compiler.disable
-                    def _capture_attn(_module, _inputs, output, *, _name=name):
-                        _capture(
-                            _module,
-                            _inputs,
-                            output,
-                            _name=f"{_name}.attn.output",
-                        )
-
-                    @torch.compiler.disable
-                    def _capture_gate(_module, _inputs, output, *, _name=name):
-                        if _inputs:
-                            _capture(
-                                _module,
-                                _inputs,
-                                _inputs[0],
-                                _name=f"{_name}.ffn.input",
-                            )
-                        _capture(
-                            _module,
-                            _inputs,
-                            output,
-                            _name=f"{_name}.ffn.router",
-                        )
-
-                    child.register_forward_hook(_capture)
 
             _kunlun_model_init._kunlun_rmsnorm_patched = True
             model_cls.__init__ = _kunlun_model_init
-
-    causal_cls = getattr(mod, "DeepseekV4ForCausalLM", None)
-    original_compute_logits = getattr(causal_cls, "compute_logits", None)
-    if original_compute_logits is not None and not getattr(
-        original_compute_logits, "_kunlun_v4_capture_patched", False
-    ):
-        @wraps(original_compute_logits)
-        def _capture_compute_logits(self, hidden_states):
-            logits = original_compute_logits(self, hidden_states)
-            if os.getenv("VLLM_KUNLUN_V4_CAPTURE") == "1" and logits is not None:
-                import torch
-                values, indices = torch.topk(
-                    logits[-1].detach().float(),
-                    k=min(10, logits.shape[-1]),
-                )
-                logging.getLogger("vllm_kunlun").info(
-                    "[V4Capture] final_logits top_ids=%s top_values=%s finite=%s",
-                    indices.cpu().tolist(),
-                    values.cpu().tolist(),
-                    bool(torch.isfinite(logits).all().item()),
-                )
-            return logits
-
-        _capture_compute_logits._kunlun_v4_capture_patched = True
-        causal_cls.compute_logits = _capture_compute_logits
 
     moe_cls = getattr(mod, "DeepseekV4MoE", None)
     moe_forward = getattr(moe_cls, "forward", None)

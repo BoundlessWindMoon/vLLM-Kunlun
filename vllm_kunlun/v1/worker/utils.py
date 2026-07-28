@@ -99,33 +99,12 @@ def _init_meta(
                     continue
                 kv_entries.append((kv, actual_dim, ratio))
     self._kv_entries = kv_entries
-    # logger.info(
-    #     "[KunlunPlugin] KVBlockZeroer.init_meta: %d kv tensors registered; "
-    #     "shapes/dims/ratios=%s",
-    #     len(kv_entries),
-    #     [(tuple(t.shape), d, r) for (t, d, r) in kv_entries],
-    # )
+
 
 
 def _zero_block_ids(self, block_ids):
-    # //todo because ssm_state dtype is only fp16, so zero_block_ids is not needed
+    # No-op: ssm_state dtype is fp16, zeroing is not needed on Kunlun.
     return
-    if not block_ids or not getattr(self, "_kv_entries", None):
-        return
-    for kv, block_dim, ratio in self._kv_entries:
-        dim_size = kv.shape[block_dim]
-        if ratio == 1:
-            for bid in block_ids:
-                bi = int(bid)
-                if 0 <= bi < dim_size:
-                    kv.select(block_dim, bi).zero_()
-        else:
-            for bid in block_ids:
-                base = int(bid) * ratio
-                for j in range(ratio):
-                    idx = base + j
-                    if 0 <= idx < dim_size:
-                        kv.select(block_dim, idx).zero_()
 
 
 # Idempotent monkey-patch: safe under fork() and re-import.
