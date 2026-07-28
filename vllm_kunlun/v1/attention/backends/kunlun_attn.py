@@ -977,7 +977,7 @@ class KunlunAttentionImpl(AttentionImpl[KunlunMetadata]):
                     max_context_len=decode_meta.max_model_len,
                     head_num=self.num_heads,
                     head_dim=self.head_size,
-                    scale=0.0,
+                    scale=self.scale,
                     kv_head_num=self.num_kv_heads,
                     block_size=key_cache.shape[2],
                     max_num_blocks_per_seq=decode_meta.block_tables.shape[1],

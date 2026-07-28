@@ -29,7 +29,7 @@ class TopKTopPSampler(nn.Module):
         super().__init__()
         self.logprobs_mode = logprobs_mode
         self.use_fp64_gumbel = use_fp64_gumbel
-        logger.info_once("Using FlashInfer for top-p & top-k sampling.")
+        logger.info_once("Using Kunlun native top-p & top-k sampling.")
         self.forward = self.forward_kunlun
         self.apply_top_k_top_p = apply_top_k_top_p
 
