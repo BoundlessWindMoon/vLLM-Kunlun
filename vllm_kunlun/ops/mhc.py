@@ -2,6 +2,18 @@
 
 import torch
 
+import logging as _logging
+
+_MHC_LOG = _logging.getLogger("vllm_kunlun")
+
+try:
+    import kunlun_ops as _kunlun_ops
+    _HAS_HC_PRE = hasattr(_kunlun_ops, "hc_pre_kunlun_impl")
+except Exception:
+    _HAS_HC_PRE = False
+
+_mhc_pre_warned = False
+
 
 def _rms_norm(x, weight, eps):
     if weight is None:
@@ -77,6 +89,24 @@ def _torch_pre(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
 def mhc_pre_tilelang(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
                      hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
                      n_splits=1, norm_weight=None, norm_eps=1e-6):
+    # Prefer the native Kunlun composite (kunlun_ops.hc_pre_kunlun_impl, hc_mult==4).
+    # Fall back to the pure-torch path if the kernel is missing or rejects the
+    # input, so environments without the kernel never crash. Logs once.
+    global _mhc_pre_warned
+    hc_mult = residual.shape[-2]
+    if _HAS_HC_PRE and hc_mult == 4:
+        try:
+            return _native_pre(
+                residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                norm_weight, norm_eps,
+            )
+        except Exception as e:  # noqa: BLE001
+            if not _mhc_pre_warned:
+                _MHC_LOG.warning(
+                    "native mhc_pre (hc_pre_kunlun_impl) failed (%s); "
+                    "falling back to torch mhc_pre for the rest of the run", e)
+                _mhc_pre_warned = True
     return _torch_pre(
         residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
         hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
