@@ -54,15 +54,22 @@ def deepseek_v4_bf16_o_proj(
     )
     if use_native_rotary:
         try:
-            # Process-wide inverse-RoPE lookup table: there is only one value per
-            # (shape,dtype)-variant of cos_sin_cache, so keeping a private cache
-            # on every wo_a module duplicates storage proportional to the number
-            # of attention layers.
+            # Process-wide inverse-RoPE lookup table, keyed by the identity of
+            # the source table. DeepSeek-V4 builds two distinct rotary tables of
+            # identical shape and dtype -- `rope_theta` for compress_ratio <= 1
+            # layers and `compress_rope_theta` for the rest (see
+            # `vllm/models/deepseek_v4/common/rope.py`) -- so a (shape, dtype)
+            # key makes every layer reuse whichever table was seen first and
+            # rotate by the wrong angle.
             caches = getattr(deepseek_v4_bf16_o_proj, "_global_inv_rope_caches", None)
             if caches is None:
                 caches = {}
                 deepseek_v4_bf16_o_proj._global_inv_rope_caches = caches
-            cache_id = (tuple(cos_sin_cache.shape), str(cos_sin_cache.dtype))
+            cache_id = (
+                cos_sin_cache.data_ptr(),
+                tuple(cos_sin_cache.shape),
+                str(cos_sin_cache.dtype),
+            )
             inv_cache = caches.get(cache_id)
             if inv_cache is None or inv_cache.device != o.device:
                 inv_cos_sin = cos_sin_cache.float().detach().clone()
